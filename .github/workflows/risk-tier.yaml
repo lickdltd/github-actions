@@ -1,0 +1,22 @@
+---
+
+name: Risk tier
+on:
+  workflow_call:
+    inputs:
+      rules-file:
+        type: string
+        required: false
+        default: .github/risk-tier.rules
+jobs:
+  label:
+    name: Label
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: lickdltd/github-actions/.github/actions/risk-tier@v1
+        with:
+          github-token: ${{ github.token }}
+          rules-file: ${{ inputs.rules-file }}

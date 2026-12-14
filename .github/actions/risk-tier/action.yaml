@@ -1,0 +1,63 @@
+name: Risk tier
+description: Label a pull request with a review risk tier (risk:routine, risk:standard or risk:high)
+inputs:
+  github-token:
+    description: Token that can read the repository and write pull request labels
+    required: true
+  rules-file:
+    description: Path in the repository to its own rules, added to the shared ones
+    required: false
+    default: .github/risk-tier.rules
+runs:
+  using: composite
+  steps:
+    - name: Classify and label
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        RULES_PATH: ${{ inputs.rules-file }}
+      run: |
+        set -euo pipefail
+
+        # The rules come from the base branch, so a pull request cannot edit the rules
+        # that grade it. A repository with no rules file gets the shared rules alone.
+        RULES="$RUNNER_TEMP/risk-tier.rules"
+        ARGS=()
+        if gh api -H "Accept: application/vnd.github.raw" \
+          "repos/$GITHUB_REPOSITORY/contents/$RULES_PATH?ref=$BASE_SHA" >"$RULES" 2>"$RULES.error"; then
+          ARGS=("$RULES")
+        elif ! grep -q "HTTP 404" "$RULES.error"; then
+          cat "$RULES.error" >&2
+          exit 1
+        fi
+
+        RESULT=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+          --jq '.[] | "\(.additions)\t\(.deletions)\t\(.filename)"' \
+          | "$GITHUB_ACTION_PATH/risk-tier.sh" ${ARGS[@]+"${ARGS[@]}"})
+        TIER=$(head -n1 <<<"$RESULT")
+
+        rank() { case $1 in high) echo 3 ;; standard) echo 2 ;; routine) echo 1 ;; *) echo 0 ;; esac; }
+
+        # A person may raise the tier by hand. Never lower it.
+        CURRENT=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels \
+          --jq '[.labels[].name | select(startswith("risk:")) | sub("^risk:"; "")] | first // ""')
+        if [ "$(rank "$CURRENT")" -gt "$(rank "$TIER")" ]; then
+          echo "Keeping risk:$CURRENT (the rules say $TIER)" >>"$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        gh label create "risk:routine" --repo "$GITHUB_REPOSITORY" --color 2da44e --force \
+          --description "Tests, docs or generated files only"
+        gh label create "risk:standard" --repo "$GITHUB_REPOSITORY" --color bf8700 --force \
+          --description "Behaviour change outside the high-risk paths"
+        gh label create "risk:high" --repo "$GITHUB_REPOSITORY" --color cf222e --force \
+          --description "Billing, auth, migrations, infrastructure, weakened checks or very large"
+
+        if [ -n "$CURRENT" ] && [ "$CURRENT" != "$TIER" ]; then
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label "risk:$CURRENT"
+        fi
+        gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label "risk:$TIER"
+
+        { echo "### risk:$TIER"; tail -n +2 <<<"$RESULT"; } >>"$GITHUB_STEP_SUMMARY"
